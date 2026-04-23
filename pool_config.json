@@ -1,0 +1,27 @@
+{
+  "connectionPool": {
+    "database": {
+      "driver": "QMYSQL",
+      "host": "127.0.0.1",
+      "port": 3306,
+      "database": "myapp",
+      "user": "app_user",
+      "password": "secure_password",
+      "charset": "utf8mb4"
+    },
+    "minConnections": 3,
+    "maxConnections": 30,
+    "initialConnections": 5,
+    "maxWaitTime": 15000,
+    "connectionTimeout": 30000,
+    "maxConnectionLifeTime": 3600000,
+    "idleTimeout": 600000,
+    "healthCheckInterval": 30000,
+    "healthCheckQuery": "SELECT 1",
+    "maxRetries": 3,
+    "retryDelay": 1000,
+    "testOnBorrow": true,
+    "testOnReturn": false,
+    "testWhileIdle": true
+  }
+}
