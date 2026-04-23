@@ -125,10 +125,11 @@ make -j$(nproc)
 
 ## 注意事项
 
-1. **线程亲和性**: 每个连接绑定到获取它的线程，不要跨线程传递 QSqlDatabase [^19^]
-2. **事务管理**: 事务期间连接被独占，应尽快提交/回滚
-3. **连接泄漏**: 务必使用 ConnectionGuard 或手动 releaseConnection
-4. **MySQL 超时**: 确保 `maxConnectionLifeTime` < MySQL `wait_timeout`
+1. **线程亲和性**: `QSqlDatabase` 连接不能跨线程使用；本连接池按线程归属连接，只复用本线程的 idle 连接。
+2. **压测建议**: 线程数不超过 `maxConnections`，否则会频繁新建/销毁连接，开销很大。
+3. **事务管理**: 事务期间连接被独占，应尽快提交/回滚。
+4. **连接泄漏**: 推荐使用 `ConnectionGuard`（或确保手动 `releaseConnection(name)`）。
+5. **MySQL 超时**: 保证 `maxConnectionLifeTime` < MySQL `wait_timeout`。
 
 ## 许可证
 
