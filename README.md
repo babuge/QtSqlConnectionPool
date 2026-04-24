@@ -10,7 +10,8 @@
 
 ## 特性
 
-- **线程安全**: QMutex + QWaitCondition + QSemaphore 三重保护
+- **线程模型**: `QThreadStorage` 每线程缓存连接（符合 Qt SQL 线程亲和性）
+- **连接上限**: `QSemaphore` 限制全局最大连接数（`maxConnections`）
 - **连接生命周期**: 自动回收过期/空闲连接，防止连接泄漏
 - **健康检查**: 借出(testOnBorrow) / 归还(testOnReturn) / 空闲(testWhileIdle) 三阶段检查
 - **动态扩容**: 运行时调整 min/max 连接数
@@ -113,6 +114,7 @@ ConnectionPool::instance().shutdown();
 | `testOnBorrow` | true | 借出时检查 |
 | `testOnReturn` | false | 归还时检查 |
 | `testWhileIdle` | true | 空闲时检查 |
+| `cleanupOnThreadExit` | true | 线程退出时自动清理该线程连接 |
 
 ## 构建
 
@@ -125,8 +127,8 @@ make -j$(nproc)
 
 ## 注意事项
 
-1. **线程亲和性**: `QSqlDatabase` 连接不能跨线程使用；本连接池按线程归属连接，只复用本线程的 idle 连接。
-2. **压测建议**: 线程数不超过 `maxConnections`，否则会频繁新建/销毁连接，开销很大。
+1. **线程亲和性**: `QSqlDatabase` 连接不能跨线程使用；本连接池使用 `QThreadStorage` 做“每线程连接缓存”。
+2. **压测建议**: 线程数尽量不超过 `maxConnections`；超过时新线程首次建连会阻塞/超时（不会跨线程挪用连接）。
 3. **事务管理**: 事务期间连接被独占，应尽快提交/回滚。
 4. **连接泄漏**: 推荐使用 `ConnectionGuard`（或确保手动 `releaseConnection(name)`）。
 5. **MySQL 超时**: 保证 `maxConnectionLifeTime` < MySQL `wait_timeout`。

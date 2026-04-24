@@ -150,7 +150,7 @@ int main(int argc, char *argv[]) {
     // 维护线程在主线程运行；Qt SQL 连接有线程亲和性，跨线程做 idle health check 会触发警告并干扰压测。
     config.testWhileIdle = false;
 
-    int type = 0;
+    int type = 2;
     switch(type)
     {
     case 0: {

@@ -81,7 +81,8 @@ PoolConfig::PoolConfig()
       retryDelay(1000),
       testOnBorrow(true),
       testOnReturn(false),
-      testWhileIdle(true) {}
+      testWhileIdle(true),
+      cleanupOnThreadExit(true) {}
 
 PoolConfig PoolConfig::fromJson(const QString& jsonPath) {
     QFile file(jsonPath);
@@ -117,6 +118,7 @@ PoolConfig PoolConfig::fromJsonObject(const QJsonObject& obj) {
     config.testOnBorrow = obj.value("testOnBorrow").toBool(true);
     config.testOnReturn = obj.value("testOnReturn").toBool(false);
     config.testWhileIdle = obj.value("testWhileIdle").toBool(true);
+    config.cleanupOnThreadExit = obj.value("cleanupOnThreadExit").toBool(true);
     return config;
 }
 
@@ -145,7 +147,33 @@ QJsonObject PoolConfig::toJsonObject() const {
     obj["testOnBorrow"] = testOnBorrow;
     obj["testOnReturn"] = testOnReturn;
     obj["testWhileIdle"] = testWhileIdle;
+    obj["cleanupOnThreadExit"] = cleanupOnThreadExit;
     return obj;
+}
+
+ConnectionPool::ThreadLocalState* ConnectionPool::tls() {
+    if (!m_tls.hasLocalData()) {
+        m_tls.setLocalData(new ThreadLocalState());
+    }
+    return m_tls.localData();
+}
+
+void ConnectionPool::cleanupCurrentThreadConnection(bool releaseSemaphore) {
+    ThreadLocalState* st = tls();
+    if (!st || st->name.isEmpty()) return;
+
+    const QString name = st->name;
+    st->name.clear();
+    st->inUse = false;
+
+    destroyConnection(name);
+
+    if (releaseSemaphore) {
+        if (st->holdsSemaphore && m_connectionSemaphore) {
+            m_connectionSemaphore->release(1);
+        }
+        st->holdsSemaphore = false;
+    }
 }
 
 // =============================================================================
@@ -204,18 +232,11 @@ void ConnectionPool::initialize(const PoolConfig& config) {
     }
     m_connectionSemaphore = new QSemaphore(m_config.maxConnections);
     lock.unlock();
-
-    for (int i = 0; i < m_config.initialConnections; ++i) {
-        QString name = createConnectionInternal();
-        if (!name.isEmpty()) {
-            QMutexLocker poolLock(&m_poolMutex);
-            m_idleConnections.enqueue(name);
-            m_stats.idleConnections.fetchAndAddOrdered(1);
-        }
-    }
+    // TLS 模型：QSqlDatabase 连接必须在创建它的线程里使用，无法“跨线程预创建”。
+    // 连接会在各线程首次 acquire 时按需创建，并受 maxConnections 限制。
     startMaintenanceTimer();
     m_initialized = true;
-    qInfo() << "ConnectionPool initialized:" << m_config.initialConnections
+    qInfo() << "ConnectionPool initialized:" << 0
             << "connections (min:" << m_config.minConnections
             << "max:" << m_config.maxConnections << ")";
 }
@@ -282,9 +303,13 @@ QString ConnectionPool::createConnectionInternal() {
     if (!opened) {
         qCritical() << "Failed to open database after" << m_config.maxRetries + 1
                     << "attempts:" << db.lastError().text();
+        if (db.isOpen()) db.close();
+        db = QSqlDatabase();
         {
             QMutexLocker dbLock(&s_dbGlobalMutex);
-            QSqlDatabase::removeDatabase(name);
+            if (QSqlDatabase::contains(name)) {
+                QSqlDatabase::removeDatabase(name);
+            }
         }
         return QString();
     }
@@ -328,72 +353,43 @@ bool ConnectionPool::acquireConnection(ConnectionGuard& guard, int timeoutMs) {
     timer.start();
     m_stats.totalRequests.fetchAndAddOrdered(1);
 
-    if (!m_connectionSemaphore->tryAcquire(1, waitTime)) {
+    ThreadLocalState* st = tls();
+    if (st->inUse) {
+        m_stats.failedRequests.fetchAndAddOrdered(1);
+        return false;
+    }
+
+    QString name = st->name;
+    // 借出占用一个“并发连接配额”；归还空闲时释放配额（连接可继续缓存在本线程）。
+    if (!m_connectionSemaphore || !m_connectionSemaphore->tryAcquire(1, waitTime)) {
         m_stats.timeoutRequests.fetchAndAddOrdered(1);
         m_stats.failedRequests.fetchAndAddOrdered(1);
         emit poolExhausted();
         qWarning() << "Failed to acquire connection: pool exhausted (waited" << waitTime << "ms)";
         return false;
     }
-
-    // Qt 的数据库连接不能跨线程使用。连接名虽是全局唯一，但连接对象只属于创建它的线程。
-    // 因此这里仅借出“归属当前线程”的空闲连接；如果当前线程没有可用连接，则在当前线程新建。
-    QString name;
-    QString toRecycle;
-    {
-        QMutexLocker lock(&m_poolMutex);
-        while (!m_shuttingDown) {
-            // 先尝试在空闲队列里找一个属于当前线程的连接
-            int n = m_idleConnections.size();
-            for (int k = 0; k < n; ++k) {
-                QString candidate = m_idleConnections.dequeue();
-                ConnectionMeta meta = m_connectionMeta.value(candidate);
-                if (meta.ownerThreadId == QThread::currentThreadId() && name.isEmpty()) {
-                    name = candidate;
-                    // 不再放回队列
-                    continue;
-                }
-                m_idleConnections.enqueue(candidate);
-            }
-
-            if (!name.isEmpty()) {
-                m_activeConnections.insert(name);
-                m_stats.idleConnections.fetchAndAddOrdered(-1);
-                m_stats.activeConnections.fetchAndAddOrdered(1);
-                break;
-            }
-
-            // 当前线程没有空闲连接：优先回收一个“其它线程留下的 idle 连接”，避免连接总数不断增长。
-            if (!m_idleConnections.isEmpty()) {
-                toRecycle = m_idleConnections.dequeue();
-                m_stats.idleConnections.fetchAndAddOrdered(-1);
-            }
-            break;
-        }
-
-        if (m_shuttingDown) {
-            m_connectionSemaphore->release(1);
-            return false;
-        }
-    }
-
-    if (name.isEmpty() && !toRecycle.isEmpty()) {
-        // 这个 idle 连接不能跨线程使用，直接销毁后在当前线程重建一个新的连接来复用“池容量”
-        destroyConnection(toRecycle);
-    }
+    st->holdsSemaphore = true;
 
     if (name.isEmpty()) {
-        QString newName = createConnectionInternal();
-        if (newName.isEmpty()) {
-            m_connectionSemaphore->release(1);
+        name = createConnectionInternal();
+        if (name.isEmpty()) {
+            if (m_connectionSemaphore) m_connectionSemaphore->release(1);
+            st->holdsSemaphore = false;
             m_stats.failedRequests.fetchAndAddOrdered(1);
             return false;
         }
-        QMutexLocker lock(&m_poolMutex);
-        m_connectionMeta[newName].lastUsedAt = QDateTime::currentDateTime();
-        m_activeConnections.insert(newName);
-        m_stats.activeConnections.fetchAndAddOrdered(1);
-        name = newName;
+        st->name = name;
+
+        if (m_config.cleanupOnThreadExit && !st->exitHookInstalled) {
+            st->exitHookInstalled = true;
+            QThread* t = QThread::currentThread();
+            QObject::connect(t, &QThread::finished, this, [this]() {
+                ThreadLocalState* st2 = tls();
+                if (st2 && !st2->inUse) {
+                    cleanupCurrentThreadConnection(true);
+                }
+            });
+        }
     }
 
     qint64 waitTimeMs = timer.elapsed();
@@ -407,20 +403,15 @@ bool ConnectionPool::acquireConnection(ConnectionGuard& guard, int timeoutMs) {
     if (m_config.testOnBorrow) {
         if (!validateAndPrepareConnection(name)) {
             qWarning() << "Connection" << name << "failed health check on borrow, recycling...";
-            destroyConnection(name);
-            QString newName = createConnectionInternal();
-            if (!newName.isEmpty()) {
-                QMutexLocker poolLock(&m_poolMutex);
-                m_connectionMeta[newName].lastUsedAt = QDateTime::currentDateTime();
-                m_activeConnections.insert(newName);
-                m_stats.activeConnections.fetchAndAddOrdered(1);
-                guard = ConnectionGuard(this, newName);
-                return true;
+            cleanupCurrentThreadConnection(false);
+            name = createConnectionInternal();
+            if (name.isEmpty()) {
+                if (m_connectionSemaphore) m_connectionSemaphore->release(1);
+                st->holdsSemaphore = false;
+                m_stats.failedRequests.fetchAndAddOrdered(1);
+                return false;
             }
-            m_connectionSemaphore->release(1);
-            m_stats.activeConnections.fetchAndAddOrdered(-1);
-            m_stats.failedRequests.fetchAndAddOrdered(1);
-            return false;
+            st->name = name;
         }
     }
 
@@ -429,6 +420,9 @@ bool ConnectionPool::acquireConnection(ConnectionGuard& guard, int timeoutMs) {
         meta.useCount++;
     });
 
+    st->inUse = true;
+    m_stats.activeConnections.fetchAndAddOrdered(1);
+    m_stats.idleConnections.store(m_stats.totalConnections.load() - m_stats.activeConnections.load());
     guard = ConnectionGuard(this, name);
     return true;
 }
@@ -451,51 +445,42 @@ bool ConnectionPool::validateAndPrepareConnection(const QString& name) {
 void ConnectionPool::releaseConnection(const QString& name) {
     if (name.isEmpty()) return;
 
-    // 关键：不要在持有 m_poolMutex 时做 QSqlDatabase / QSqlQuery 操作（可能阻塞导致整个池“卡住”）
-    {
-        QMutexLocker lock(&m_poolMutex);
-        if (!m_activeConnections.contains(name)) {
-            qWarning() << "Attempted to release connection that is not active:" << name;
-            return;
-        }
-        m_activeConnections.remove(name);
+    ThreadLocalState* st = tls();
+    if (!st || st->name != name || !st->inUse) {
+        qWarning() << "Attempted to release connection that is not active in current thread:" << name;
+        return;
     }
+    st->inUse = false;
+    m_stats.activeConnections.fetchAndAddOrdered(-1);
+    m_stats.idleConnections.store(m_stats.totalConnections.load() - m_stats.activeConnections.load());
 
     if (m_shuttingDown) {
-        destroyConnection(name);
-        m_connectionSemaphore->release(1);
+        cleanupCurrentThreadConnection(true);
         return;
     }
 
     const bool isValid = QSqlDatabase::contains(name) && QSqlDatabase::database(name).isOpen();
     if (!isValid || (m_config.testOnReturn && !validateAndPrepareConnection(name))) {
-        destroyConnection(name);
-        m_connectionSemaphore->release(1);
-        ensureMinConnections();
+        cleanupCurrentThreadConnection(true);
         return;
     }
 
     ConnectionMeta meta = getMeta(name);
     if (isConnectionExpired(meta) || isConnectionIdleTooLong(meta)) {
-        destroyConnection(name);
-        m_connectionSemaphore->release(1);
+        cleanupCurrentThreadConnection(true);
         m_stats.connectionsRecycled.fetchAndAddOrdered(1);
         emit connectionRecycled(name);
-        ensureMinConnections();
         return;
     }
 
-    {
-        QMutexLocker lock(&m_poolMutex);
-        m_idleConnections.enqueue(name);
-    }
     updateMeta(name, [](ConnectionMeta& meta) {
         meta.lastUsedAt = QDateTime::currentDateTime();
     });
-    m_stats.activeConnections.fetchAndAddOrdered(-1);
-    m_stats.idleConnections.fetchAndAddOrdered(1);
-    m_connectionSemaphore->release(1);
-    m_condition.wakeOne();
+
+    if (m_connectionSemaphore) {
+        m_connectionSemaphore->release(1);
+    }
+    st->holdsSemaphore = false;
 }
 
 void ConnectionPool::releaseConnection(QSqlDatabase& db) {
@@ -528,8 +513,10 @@ void ConnectionPool::destroyConnection(const QString& name) {
     {
         QMutexLocker dbLock(&s_dbGlobalMutex);
         if (QSqlDatabase::contains(name)) {
-            QSqlDatabase db = QSqlDatabase::database(name);
-            if (db.isOpen()) db.close();
+            {
+                QSqlDatabase db = QSqlDatabase::database(name);
+                if (db.isOpen()) db.close();
+            }
             QSqlDatabase::removeDatabase(name);
         }
     }
@@ -539,50 +526,34 @@ void ConnectionPool::destroyConnection(const QString& name) {
 }
 
 void ConnectionPool::ensureMinConnections() {
-    QMutexLocker lock(&m_poolMutex);
-    int currentTotal = m_idleConnections.size() + m_activeConnections.size();
-    int needed = m_config.minConnections - currentTotal;
-    if (needed <= 0) return;
-    lock.unlock();
-
-    for (int i = 0; i < needed; ++i) {
-        if (!m_connectionSemaphore->tryAcquire(1, 1000)) break;
-        QString name = createConnectionInternal();
-        if (!name.isEmpty()) {
-            QMutexLocker poolLock(&m_poolMutex);
-            m_idleConnections.enqueue(name);
-            m_stats.idleConnections.fetchAndAddOrdered(1);
-            m_condition.wakeOne();
-        } else {
-            m_connectionSemaphore->release(1);
-            break;
-        }
+    // TLS 模型：minConnections 仅对“当前线程”有意义（其它线程不能预创建连接）。
+    if (m_config.minConnections <= 0) return;
+    ThreadLocalState* st = tls();
+    if (!st || !st->name.isEmpty()) return;
+    if (!m_connectionSemaphore || !m_connectionSemaphore->tryAcquire(1, 0)) return;
+    st->holdsSemaphore = true;
+    const QString name = createConnectionInternal();
+    if (name.isEmpty()) {
+        m_connectionSemaphore->release(1);
+        st->holdsSemaphore = false;
+        return;
     }
+    st->name = name;
+    // 预热连接保持在线程内，但不长期占用并发配额（与 release 后空闲缓存一致）
+    if (m_connectionSemaphore) {
+        m_connectionSemaphore->release(1);
+    }
+    st->holdsSemaphore = false;
 }
 
 void ConnectionPool::shrinkPoolIfNeeded() {
-    QMutexLocker lock(&m_poolMutex);
-    int currentTotal = m_idleConnections.size() + m_activeConnections.size();
-    if (currentTotal <= m_config.minConnections) return;
-
-    QList<QString> toRemove;
-    QQueue<QString> newIdle;
-    while (!m_idleConnections.isEmpty()) {
-        QString name = m_idleConnections.dequeue();
-        ConnectionMeta meta = getMeta(name);
-        if (isConnectionExpired(meta) || isConnectionIdleTooLong(meta)) {
-            toRemove.append(name);
-        } else {
-            newIdle.enqueue(name);
-        }
-    }
-    m_idleConnections = newIdle;
-    lock.unlock();
-
-    for (const QString& name : toRemove) {
-        destroyConnection(name);
-        m_connectionSemaphore->release(1);
-        m_stats.idleConnections.fetchAndAddOrdered(-1);
+    // TLS 模型下只回收当前线程的“空闲连接”
+    ThreadLocalState* st = tls();
+    if (!st || st->name.isEmpty() || st->inUse) return;
+    const ConnectionMeta meta = getMeta(st->name);
+    if (isConnectionExpired(meta) || isConnectionIdleTooLong(meta)) {
+        const QString name = st->name;
+        cleanupCurrentThreadConnection(true);
         m_stats.connectionsRecycled.fetchAndAddOrdered(1);
         emit connectionRecycled(name);
     }
@@ -608,40 +579,20 @@ void ConnectionPool::performMaintenance() {
     if (m_shuttingDown) return;
 
     if (m_config.testWhileIdle) {
-        // 不要在持有 m_poolMutex 时做 DB/Query 调用，避免卡住整个连接池
-        QList<QString> idleSnapshot;
-        {
-            QMutexLocker lock(&m_poolMutex);
-            for (const QString& n : m_idleConnections) idleSnapshot.append(n);
-        }
-
-        QList<QString> unhealthy;
-        for (const QString& name : idleSnapshot) {
-            // Qt SQL 连接有线程亲和性：只在“归属线程”里做 database()/query。
-            // 维护定时器通常跑在初始化线程（例如主线程），因此这里必须跳过其它线程的连接。
-            const ConnectionMeta meta = getMeta(name);
-            if (meta.ownerThreadId != QThread::currentThreadId()) {
-                continue;
-            }
-            if (!validateAndPrepareConnection(name)) {
-                unhealthy.append(name);
+        // TLS 模型：只能在当前线程检查当前线程连接
+        ThreadLocalState* st = tls();
+        if (st && !st->name.isEmpty() && !st->inUse) {
+            if (!validateAndPrepareConnection(st->name)) {
+                const QString name = st->name;
+                cleanupCurrentThreadConnection(true);
+                m_stats.healthCheckFailures.fetchAndAddOrdered(1);
+                emit healthCheckFailed(name, "Maintenance check failed");
             } else {
-                updateMeta(name, [](ConnectionMeta& meta) {
+                updateMeta(st->name, [](ConnectionMeta& meta) {
                     meta.lastCheckAt = QDateTime::currentDateTime();
                 });
             }
         }
-        for (const QString& name : unhealthy) {
-            QMutexLocker lock(&m_poolMutex);
-            m_idleConnections.removeAll(name);
-            m_stats.idleConnections.fetchAndAddOrdered(-1);
-            lock.unlock();
-            destroyConnection(name);
-            m_connectionSemaphore->release(1);
-            m_stats.healthCheckFailures.fetchAndAddOrdered(1);
-            emit healthCheckFailed(name, "Maintenance check failed");
-        }
-        if (!unhealthy.isEmpty()) ensureMinConnections();
     }
 
     shrinkPoolIfNeeded();
@@ -660,10 +611,7 @@ void ConnectionPool::updateMeta(const QString& name, std::function<void(Connecti
 }
 
 void ConnectionPool::updateStatistics() {
-    QMutexLocker lock(&m_poolMutex);
-    m_stats.idleConnections.store(m_idleConnections.size());
-    m_stats.activeConnections.store(m_activeConnections.size());
-    lock.unlock();
+    m_stats.idleConnections.store(m_stats.totalConnections.load() - m_stats.activeConnections.load());
     emit statisticsUpdated(m_stats);
 }
 
@@ -740,66 +688,32 @@ void ConnectionPool::shutdown() {
     if (m_shuttingDown) return;
     m_shuttingDown = true;
     stopMaintenanceTimer();
-    m_condition.wakeAll();
 
     QElapsedTimer timer;
     timer.start();
     while (timer.elapsed() < 30000) {
-        {
-            QMutexLocker lock(&m_poolMutex);
-            if (m_activeConnections.isEmpty()) break;
-        }
+        if (m_stats.activeConnections.load() == 0) break;
         QThread::msleep(100);
     }
-
-    struct NameAndOwner {
-        QString name;
-        Qt::HANDLE owner;
-    };
-    QList<NameAndOwner> allConnections;
-    {
-        QMutexLocker lock(&m_poolMutex);
-        while (!m_idleConnections.isEmpty()) {
-            const QString n = m_idleConnections.dequeue();
-            allConnections.append({n, m_connectionMeta.value(n).ownerThreadId});
-        }
-        for (const QString& n : m_activeConnections) {
-            allConnections.append({n, m_connectionMeta.value(n).ownerThreadId});
-        }
-        m_activeConnections.clear();
-        m_connectionMeta.clear();
-    }
-    const Qt::HANDLE currentTid = QThread::currentThreadId();
-    for (const auto& item : allConnections) {
-        // Qt SQL 连接有线程亲和性：不要在 shutdown 的调用线程里销毁其它线程创建的连接，
-        // 否则会触发 "requested database does not belong to the calling thread."。
-        // 这些连接会在其线程内下一次归还/回收时被正常销毁；此处仅清理池内引用以完成 shutdown。
-        if (item.owner == currentTid) {
-            destroyConnection(item.name);
-        }
-    }
+    // TLS 模型：shutdown 只保证“当前线程”立即清理；
+    // 其它线程连接可通过 cleanupOnThreadExit 或在其线程内下一次 release 时清理。
+    cleanupCurrentThreadConnection(true);
 
     if (m_connectionSemaphore) {
         delete m_connectionSemaphore;
         m_connectionSemaphore = nullptr;
+    }
+    {
+        QMutexLocker lock(&m_poolMutex);
+        m_connectionMeta.clear();
     }
     m_initialized = false;
     qInfo() << "ConnectionPool shutdown complete";
 }
 
 void ConnectionPool::purgePool() {
-    QSet<QString> toPurge;
-    {
-        QMutexLocker lock(&m_poolMutex);
-        while (!m_idleConnections.isEmpty()) {
-            toPurge.insert(m_idleConnections.dequeue());
-        }
-    }
-    for (const QString& name : toPurge) {
-        destroyConnection(name);
-        m_connectionSemaphore->release(1);
-    }
-    ensureMinConnections();
+    // TLS 模型：只能清理当前线程连接
+    cleanupCurrentThreadConnection(true);
 }
 
 bool ConnectionPool::isInitialized() const {

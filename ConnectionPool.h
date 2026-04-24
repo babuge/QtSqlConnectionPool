@@ -22,6 +22,7 @@
 #include <QDebug>
 #include <QElapsedTimer>
 #include <QSemaphore>
+#include <QThreadStorage>
 #include <QVariantMap>
 #include <functional>
 
@@ -99,6 +100,8 @@ struct PoolConfig {
     bool testOnBorrow;
     bool testOnReturn;
     bool testWhileIdle;
+    // 线程退出时自动清理该线程的连接（更符合 Qt SQL 线程亲和性）
+    bool cleanupOnThreadExit;
 
     PoolConfig();
 
@@ -198,14 +201,19 @@ private:
     void updateMeta(const QString& name, std::function<void(ConnectionMeta&)> updater);
     void updateStatistics();
 
+    struct ThreadLocalState {
+        QString name;
+        bool inUse = false;           // 同一线程内禁止并发借出
+        bool holdsSemaphore = false;  // 该线程是否占用了一个 maxConnections 配额
+        bool exitHookInstalled = false;
+    };
+    ThreadLocalState* tls();
+    void cleanupCurrentThreadConnection(bool releaseSemaphore);
+
     mutable QReadWriteLock m_configLock;
     PoolConfig m_config;
 
     mutable QMutex m_poolMutex;
-    QWaitCondition m_condition;
-
-    QQueue<QString> m_idleConnections;
-    QSet<QString> m_activeConnections;
     QMap<QString, ConnectionMeta> m_connectionMeta;
 
     mutable QReadWriteLock m_statsLock;
@@ -216,6 +224,8 @@ private:
 
     bool m_initialized;
     bool m_shuttingDown;
+
+    QThreadStorage<ThreadLocalState*> m_tls;
 
     static QMutex s_dbGlobalMutex;
     // MySQL 客户端库在 Windows 上并发初始化/建连偶发不稳定时，用于串行化 open()
